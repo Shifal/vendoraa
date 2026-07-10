@@ -7,8 +7,14 @@ import {
 import { useLocalSearchParams, useRouter, Stack } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import * as Location from 'expo-location';
+import * as Speech from 'expo-speech';
+import * as Haptics from 'expo-haptics';
 import { ThemedText } from '@/components/themed-text';
 import { API_BASE_URL } from '@/utils/config';
+import {
+  startVoiceRecording, stopAndExtract, confirmAndSave,
+  cancelRecording, ExtractedItem,
+} from '@/utils/vendor-agent';
 
 type Vendor = {
   vendor_id: string;
@@ -26,13 +32,47 @@ type Item = {
   status: string;
 };
 
-const STATUS_STYLES: Record<string, { bg: string; text: string }> = {
-  available: { bg: '#EAF3DE', text: '#27500A' },
-  low_stock: { bg: '#FAEEDA', text: '#633806' },
-  sold_out: { bg: '#F1EFE8', text: '#5F5E5A' },
+const STATUS_STYLES: Record<string, { bg: string; text: string; dot: string }> = {
+  available: { bg: '#EAF3DE', text: '#27500A', dot: '#4C9A2A' },
+  low_stock: { bg: '#FAEEDA', text: '#633806', dot: '#D98E1E' },
+  sold_out: { bg: '#F1EFE8', text: '#5F5E5A', dot: '#9A9890' },
 };
 
+// Emoji icons per normalized item name — no reading required to recognize
+// what item a card refers to. Falls back to a generic basket emoji.
+const ITEM_ICONS: Record<string, string> = {
+  tomato: '🍅', onion: '🧅', potato: '🥔', mango: '🥭', chai: '☕',
+  banana: '🍌', grapes: '🍇', cauliflower: '🥦', spinach: '🥬',
+  coriander: '🌿', chilli: '🌶️', ginger: '🫚', garlic: '🧄',
+  okra: '🫛', 'bitter gourd': '🥒', brinjal: '🍆',
+};
+
+function getIcon(name: string): string {
+  return ITEM_ICONS[name?.toLowerCase()] || '🧺';
+}
+
+// Maps Whisper's detected ISO language code to a text-to-speech voice
+// locale. Falls back to Hindi, which covers by far the largest share of
+// vendors and is close enough to be understood even if slightly off.
+const TTS_LOCALE_MAP: Record<string, string> = {
+  hi: 'hi-IN', ta: 'ta-IN', te: 'te-IN', kn: 'kn-IN',
+  mr: 'mr-IN', bn: 'bn-IN', gu: 'gu-IN', pa: 'pa-IN',
+  en: 'en-IN',
+};
+
+function speak(text: string, langCode?: string) {
+  if (!text) return;
+  Speech.stop();
+  Speech.speak(text, {
+    language: TTS_LOCALE_MAP[langCode || ''] || 'hi-IN',
+    rate: 0.88,
+    pitch: 1.0,
+  });
+}
+
 const UNITS = ['kg', 'piece', 'plate', 'dozen', 'bunch', 'glass'];
+
+type AgentState = 'idle' | 'recording' | 'processing' | 'confirming' | 'saving' | 'done';
 
 export default function VendorAppScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
@@ -43,11 +83,21 @@ export default function VendorAppScreen() {
   const [refreshing, setRefreshing] = useState(false);
   const [togglingStatus, setTogglingStatus] = useState(false);
 
+  const [showManualAdd, setShowManualAdd] = useState(false);
   const [itemName, setItemName] = useState('');
   const [itemPrice, setItemPrice] = useState('');
   const [itemQty, setItemQty] = useState('');
   const [itemUnit, setItemUnit] = useState('kg');
   const [addingItem, setAddingItem] = useState(false);
+
+  // Voice agent state
+  const [agentState, setAgentState] = useState<AgentState>('idle');
+  const [agentFeedback, setAgentFeedback] = useState<string | null>(null);
+  const [lastTranscript, setLastTranscript] = useState<string | null>(null);
+  const [pendingItems, setPendingItems] = useState<ExtractedItem[]>([]);
+  const [unclearNote, setUnclearNote] = useState<string | null>(null);
+  const [confirmationSpeech, setConfirmationSpeech] = useState<string | null>(null);
+  const [detectedLanguage, setDetectedLanguage] = useState<string>('hi');
 
   const loadAll = useCallback(async () => {
     try {
@@ -67,38 +117,28 @@ export default function VendorAppScreen() {
     }
   }, [id]);
 
+  useEffect(() => { loadAll(); }, [loadAll]);
+
+  // Stop any in-flight speech when the screen unmounts.
   useEffect(() => {
-    loadAll();
-  }, [loadAll]);
+    return () => { Speech.stop(); };
+  }, []);
 
   const onRefresh = useCallback(() => {
     setRefreshing(true);
     loadAll();
   }, [loadAll]);
 
-  // Heartbeat: keep vendor alive every 60s while open, AND immediately
-  // whenever the app comes back to the foreground (e.g. vendor unlocks
-  // their phone after a while) — closes the gap left by backgrounded
-  // JS timers not firing while the app is minimized/locked.
   useEffect(() => {
     if (!vendor || vendor.status !== 'open') return;
-
     const sendHeartbeat = () => {
       fetch(`${API_BASE_URL}/vendors/${id}/heartbeat`, { method: 'PATCH' }).catch(() => {});
     };
-
     const interval = setInterval(sendHeartbeat, 60000);
-
     const subscription = AppState.addEventListener('change', (nextState: AppStateStatus) => {
-      if (nextState === 'active') {
-        sendHeartbeat();
-      }
+      if (nextState === 'active') sendHeartbeat();
     });
-
-    return () => {
-      clearInterval(interval);
-      subscription.remove();
-    };
+    return () => { clearInterval(interval); subscription.remove(); };
   }, [vendor?.status, id]);
 
   const getCurrentLocation = async (): Promise<{ lat: number; lng: number } | null> => {
@@ -107,9 +147,7 @@ export default function VendorAppScreen() {
       if (status !== 'granted') return null;
       const pos = await Location.getCurrentPositionAsync({});
       return { lat: pos.coords.latitude, lng: pos.coords.longitude };
-    } catch {
-      return null;
-    }
+    } catch { return null; }
   };
 
   const toggleOpenClosed = async () => {
@@ -117,7 +155,6 @@ export default function VendorAppScreen() {
     setTogglingStatus(true);
     try {
       if (vendor.status !== 'open') {
-        // Going open — grab current GPS and send it
         const loc = await getCurrentLocation();
         const res = await fetch(`${API_BASE_URL}/vendors/${id}/go-open`, {
           method: 'PATCH',
@@ -126,13 +163,11 @@ export default function VendorAppScreen() {
         });
         const data = await res.json();
         setVendor(data);
-        if (loc) {
-          Alert.alert('You are live!', `Your location has been updated. Buyers near you can now see your stall.`);
-        } else {
-          Alert.alert('You are live!', 'Location permission denied — buyers will see your last known location.');
-        }
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+        Alert.alert('You are live!', loc
+          ? 'Your location has been updated. Buyers near you can now see your stall.'
+          : 'Location permission denied — buyers will see your last known location.');
       } else {
-        // Going closed
         const res = await fetch(`${API_BASE_URL}/vendors/${id}/go-closed`, { method: 'PATCH' });
         const data = await res.json();
         setVendor(data);
@@ -141,6 +176,112 @@ export default function VendorAppScreen() {
       Alert.alert('Error', err.message);
     } finally {
       setTogglingStatus(false);
+    }
+  };
+
+  const resetAgent = () => {
+    Speech.stop();
+    setAgentState('idle');
+    setAgentFeedback(null);
+    setLastTranscript(null);
+    setPendingItems([]);
+    setUnclearNote(null);
+    setConfirmationSpeech(null);
+  };
+
+  // ── Voice agent: start / stop ─────────────────────────
+  const handleMicPress = async () => {
+    if (agentState === 'recording') {
+      // Stop and extract
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+      setAgentState('processing');
+      setAgentFeedback('Transcribing and understanding your voice...');
+      try {
+        const result = await stopAndExtract();
+        setLastTranscript(result.transcript || null);
+        setDetectedLanguage(result.language || 'hi');
+
+        if (result.status === 'nothing_found') {
+          Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
+          setAgentFeedback(`${result.message}`);
+          setAgentState('done');
+          return;
+        }
+
+        // Always go to confirmation — vendor must verify
+        setPendingItems(result.items || []);
+        setUnclearNote(result.unclear || null);
+        setConfirmationSpeech(result.confirmation_speech || null);
+        setAgentState('confirming');
+        setAgentFeedback(null);
+
+        // Speak the confirmation aloud immediately — this is the primary
+        // way an illiterate vendor checks the AI understood correctly.
+        if (result.confirmation_speech) {
+          speak(result.confirmation_speech, result.language);
+        }
+      } catch (err: any) {
+        cancelRecording();
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
+        setAgentFeedback(`${err.message}`);
+        setAgentState('done');
+      }
+      return;
+    }
+
+    // Start recording
+    resetAgent();
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+    setAgentState('recording');
+    try {
+      await startVoiceRecording();
+    } catch (err: any) {
+      setAgentState('idle');
+      setAgentFeedback(`${err.message}`);
+    }
+  };
+
+  // ── Confirmation: replay the spoken summary ──────────
+  const replayConfirmation = () => {
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    if (confirmationSpeech) speak(confirmationSpeech, detectedLanguage);
+  };
+
+  // ── Confirmation: speak just one item ────────────────
+  const speakItem = (item: ExtractedItem) => {
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    if (item.speech) speak(item.speech, detectedLanguage);
+  };
+
+  // ── Confirmation: remove a single item ───────────────
+  const removeItem = (index: number) => {
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    setPendingItems((prev) => prev.filter((_, i) => i !== index));
+  };
+
+  // ── Confirmation: vendor confirms → save ─────────────
+  const handleConfirm = async () => {
+    if (pendingItems.length === 0) {
+      Alert.alert('Nothing to add', 'All items were removed. Try speaking again.');
+      resetAgent();
+      return;
+    }
+    Speech.stop();
+    setAgentState('saving');
+    try {
+      const result = await confirmAndSave(id as string, pendingItems);
+      const savedList = result.saved?.join(', ') || '';
+      const skippedMsg = result.skipped?.length
+        ? `\nSkipped: ${result.skipped.join(', ')}`
+        : '';
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      setAgentFeedback(`Added: ${savedList}${skippedMsg}`);
+      setAgentState('done');
+      loadAll();
+    } catch (err: any) {
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
+      setAgentFeedback(`${err.message}`);
+      setAgentState('done');
     }
   };
 
@@ -166,10 +307,8 @@ export default function VendorAppScreen() {
         const data = await res.json();
         Alert.alert('Could not add item', data.detail || 'Something went wrong');
       } else {
-        setItemName('');
-        setItemPrice('');
-        setItemQty('');
-        setItemUnit('kg');
+        setItemName(''); setItemPrice(''); setItemQty(''); setItemUnit('kg');
+        setShowManualAdd(false);
         loadAll();
       }
     } catch (err: any) {
@@ -189,14 +328,26 @@ export default function VendorAppScreen() {
   };
 
   if (loading) {
-    return (
-      <View style={styles.center}>
-        <ActivityIndicator size="large" />
-      </View>
-    );
+    return <View style={styles.center}><ActivityIndicator size="large" /></View>;
   }
 
   const isOpen = vendor?.status === 'open';
+
+  const micIcon = agentState === 'recording'
+    ? 'stop-circle'
+    : agentState === 'processing'
+    ? 'hourglass-outline'
+    : 'mic';
+
+  const micBg = agentState === 'recording'
+    ? '#C0392B'
+    : '#1D9E75';
+
+  const micLabel = agentState === 'recording'
+    ? 'Tap to stop'
+    : agentState === 'processing'
+    ? 'Processing...'
+    : 'Tap and speak your stock';
 
   return (
     <View style={styles.container}>
@@ -234,70 +385,281 @@ export default function VendorAppScreen() {
       <ScrollView
         contentContainerStyle={{ padding: 16, gap: 14 }}
         refreshControl={
-          <RefreshControl
-            refreshing={refreshing}
-            onRefresh={onRefresh}
-            tintColor="#1D9E75"
-            colors={['#1D9E75']}
-          />
+          <RefreshControl refreshing={refreshing} onRefresh={onRefresh}
+            tintColor="#1D9E75" colors={['#1D9E75']} />
         }
       >
-        <View style={styles.addCard}>
-          <ThemedText type="defaultSemiBold" style={{ marginBottom: 10 }}>
-            Add today's item
-          </ThemedText>
-          <TextInput
-            placeholder="Item name (e.g. tomato)"
-            placeholderTextColor="#999"
-            value={itemName}
-            onChangeText={setItemName}
-            style={styles.input}
-          />
-          <View style={{ flexDirection: 'row', gap: 10, marginTop: 8 }}>
-            <TextInput
-              placeholder="Price"
-              placeholderTextColor="#999"
-              value={itemPrice}
-              onChangeText={setItemPrice}
-              keyboardType="numeric"
-              style={[styles.input, { flex: 1 }]}
-            />
-            <TextInput
-              placeholder="Quantity"
-              placeholderTextColor="#999"
-              value={itemQty}
-              onChangeText={setItemQty}
-              keyboardType="numeric"
-              style={[styles.input, { flex: 1 }]}
-            />
+        {/* ── AI Voice Agent card ──────────────────────── */}
+        <View style={styles.agentCard}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 4, justifyContent: 'center' }}>
+            <Ionicons name="sparkles" size={16} color="#1D9E75" />
+            <ThemedText type="defaultSemiBold">AI Voice Update</ThemedText>
           </View>
+          <ThemedText style={{ fontSize: 12, opacity: 0.6, marginBottom: 18, textAlign: 'center' }}>
+            Speak in any language — Hindi, English, Tamil, or mixed.
+          </ThemedText>
 
-          {/* Unit selector */}
-          <View style={styles.unitRow}>
-            {UNITS.map((u) => (
+          {/* ── Mic button (hidden during confirmation) ── */}
+          {agentState !== 'confirming' && agentState !== 'saving' && (
+            <>
               <Pressable
-                key={u}
-                onPress={() => setItemUnit(u)}
-                style={[styles.unitChip, itemUnit === u && styles.unitChipActive]}
+                onPress={handleMicPress}
+                disabled={agentState === 'processing'}
+                style={[
+                  styles.micCircle,
+                  { backgroundColor: micBg },
+                  agentState === 'processing' && { opacity: 0.7 },
+                ]}
               >
-                <ThemedText style={{ fontSize: 11, color: itemUnit === u ? '#04342C' : '#fff' }}>
-                  {u}
+                {agentState === 'processing' ? (
+                  <ActivityIndicator size="large" color="#fff" />
+                ) : (
+                  <Ionicons name={micIcon as any} size={48} color="#fff" />
+                )}
+              </Pressable>
+
+              <ThemedText style={{
+                textAlign: 'center', marginTop: 12, fontSize: 13, fontWeight: '600',
+                color: agentState === 'recording' ? '#C0392B' : '#1D9E75',
+              }}>
+                {micLabel}
+              </ThemedText>
+
+              {agentState === 'recording' && (
+                <View style={[styles.recordingIndicator, { justifyContent: 'center' }]}>
+                  <View style={styles.recordingDot} />
+                  <ThemedText style={{ fontSize: 12, color: '#C0392B' }}>
+                    Recording... tap to stop
+                  </ThemedText>
+                </View>
+              )}
+            </>
+          )}
+
+          {/* ── Transcript box (secondary aid — not required) ── */}
+          {lastTranscript && (
+            <View style={styles.transcriptBox}>
+              <ThemedText style={{ fontSize: 10, opacity: 0.5, marginBottom: 2 }}>Heard:</ThemedText>
+              <ThemedText style={{ fontSize: 12, fontStyle: 'italic' }}>"{lastTranscript}"</ThemedText>
+            </View>
+          )}
+
+          {/* ── Confirmation UI ──────────────────────────── */}
+          {(agentState === 'confirming' || agentState === 'saving') && (
+            <View style={{ width: '100%' }}>
+              {/* Big replay-speech button — the primary confirmation channel */}
+              <Pressable onPress={replayConfirmation} style={styles.replayButton}>
+                <Ionicons name="volume-high" size={22} color="#1D9E75" />
+                <ThemedText style={{ color: '#1D9E75', fontWeight: '700', fontSize: 13 }}>
+                  🔊 Play again
                 </ThemedText>
               </Pressable>
-            ))}
-          </View>
 
-          <Pressable onPress={handleAddItem} disabled={addingItem} style={styles.addButton}>
-            {addingItem ? (
-              <ActivityIndicator size="small" color="#fff" />
-            ) : (
-              <ThemedText style={{ color: '#fff', fontWeight: '600', fontSize: 13 }}>
-                Add / Update item
+              <ThemedText type="defaultSemiBold" style={{ marginBottom: 4, marginTop: 10, textAlign: 'center' }}>
+                Is this correct?
               </ThemedText>
-            )}
-          </Pressable>
+
+              {unclearNote ? (
+                <View style={styles.warningBox}>
+                  <Ionicons name="warning-outline" size={14} color="#633806" />
+                  <ThemedText style={{ fontSize: 12, color: '#633806', flex: 1 }}>
+                    {unclearNote}
+                  </ThemedText>
+                </View>
+              ) : null}
+
+              {pendingItems.map((item, index) => {
+                const statusStyle = STATUS_STYLES[item.status] || STATUS_STYLES.available;
+                const hasLowConfidence = item.confidence === 'low';
+                return (
+                  <View
+                    key={index}
+                    style={[
+                      styles.confirmItemCard,
+                      hasLowConfidence && styles.confirmItemCardWarn,
+                    ]}
+                  >
+                    <View style={styles.confirmItemHeader}>
+                      {/* Tap the icon to hear just this item spoken again */}
+                      <Pressable
+                        onPress={() => speakItem(item)}
+                        style={styles.iconCircle}
+                        hitSlop={6}
+                      >
+                        <ThemedText style={{ fontSize: 34 }}>{getIcon(item.name)}</ThemedText>
+                      </Pressable>
+
+                      <View style={{ flex: 1, marginLeft: 10 }}>
+                        <ThemedText type="defaultSemiBold" style={{ textTransform: 'capitalize' }}>
+                          {item.name}
+                        </ThemedText>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, marginTop: 2 }}>
+                          <View style={[styles.statusDot, { backgroundColor: statusStyle.dot }]} />
+                          <ThemedText style={{ fontSize: 11, color: statusStyle.text }}>
+                            {item.status.replace('_', ' ')}
+                          </ThemedText>
+                        </View>
+                      </View>
+
+                      {/* Big, unambiguous remove target */}
+                      <Pressable onPress={() => removeItem(index)} hitSlop={10} style={styles.removeButton}>
+                        <Ionicons name="close-circle" size={30} color="#C0392B" />
+                      </Pressable>
+                    </View>
+
+                    <View style={styles.confirmItemDetails}>
+                      {item.price != null && (
+                        <View style={styles.detailChip}>
+                          <ThemedText style={{ fontSize: 16, fontWeight: '700', color: '#1D9E75' }}>
+                            ₹{item.price}
+                          </ThemedText>
+                          <ThemedText style={{ fontSize: 12, opacity: 0.6 }}>/{item.unit}</ThemedText>
+                        </View>
+                      )}
+                      {item.quantity != null && (
+                        <View style={styles.detailChip}>
+                          <ThemedText style={{ fontSize: 16, fontWeight: '700' }}>
+                            {item.quantity}
+                          </ThemedText>
+                          <ThemedText style={{ fontSize: 12, opacity: 0.6 }}>{item.unit}</ThemedText>
+                        </View>
+                      )}
+                      {item.quantity == null && item.status === 'low_stock' && (
+                        <View style={styles.detailChip}>
+                          <ThemedText style={{ fontSize: 12, color: '#633806' }}>limited stock</ThemedText>
+                        </View>
+                      )}
+                    </View>
+
+                    {hasLowConfidence && item.note && (
+                      <ThemedText style={{ fontSize: 11, color: '#BA7517', marginTop: 4 }}>
+                        ⚠ {item.note}
+                      </ThemedText>
+                    )}
+
+                    {item.price == null && item.status !== 'sold_out' && (
+                      <ThemedText style={{ fontSize: 11, color: '#C0392B', marginTop: 4 }}>
+                        Price missing — this item will be skipped unless you add it manually.
+                      </ThemedText>
+                    )}
+                  </View>
+                );
+              })}
+
+              {pendingItems.length === 0 && (
+                <ThemedText style={{ textAlign: 'center', opacity: 0.6, marginVertical: 12 }}>
+                  All items removed. Try speaking again.
+                </ThemedText>
+              )}
+
+              <Pressable
+                onPress={handleConfirm}
+                disabled={agentState === 'saving' || pendingItems.length === 0}
+                style={[
+                  styles.confirmButton,
+                  (agentState === 'saving' || pendingItems.length === 0) && { opacity: 0.6 },
+                ]}
+              >
+                {agentState === 'saving' ? (
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                    <ActivityIndicator size="small" color="#fff" />
+                    <ThemedText style={{ color: '#fff', fontWeight: '700' }}>Adding to stock...</ThemedText>
+                  </View>
+                ) : (
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                    <Ionicons name="checkmark-circle" size={26} color="#fff" />
+                    <ThemedText style={{ color: '#fff', fontWeight: '700', fontSize: 16 }}>
+                      Yes, add {pendingItems.length}
+                    </ThemedText>
+                  </View>
+                )}
+              </Pressable>
+
+              <Pressable onPress={resetAgent} style={styles.retryButton}>
+                <Ionicons name="mic-outline" size={22} color="#C0392B" />
+                <ThemedText style={{ color: '#C0392B', fontWeight: '700', fontSize: 15 }}>
+                  No, try again
+                </ThemedText>
+              </Pressable>
+            </View>
+          )}
+
+          {/* ── Post-save feedback ───────────────────────── */}
+          {agentFeedback && agentState === 'done' && (
+            <View style={styles.agentFeedback}>
+              <ThemedText style={{ fontSize: 13 }}>{agentFeedback}</ThemedText>
+            </View>
+          )}
+
+          {agentState === 'done' && (
+            <Pressable onPress={resetAgent} style={{ marginTop: 10, alignSelf: 'center' }}>
+              <ThemedText style={{ fontSize: 12, color: '#1D9E75' }}>Tap mic to speak again</ThemedText>
+            </Pressable>
+          )}
         </View>
 
+        {/* ── Manual add toggle ────────────────────────── */}
+        <Pressable onPress={() => setShowManualAdd((v) => !v)} style={styles.manualToggle}>
+          <Ionicons name={showManualAdd ? 'chevron-up' : 'chevron-down'} size={16} color="#1D9E75" />
+          <ThemedText style={{ fontSize: 13, color: '#1D9E75', fontWeight: '600' }}>
+            {showManualAdd ? 'Hide manual add' : 'Add item manually'}
+          </ThemedText>
+        </Pressable>
+
+        {showManualAdd && (
+          <View style={styles.addCard}>
+            <ThemedText type="defaultSemiBold" style={{ marginBottom: 10 }}>Add manually</ThemedText>
+            <TextInput
+              placeholder="Item name (e.g. tomato)"
+              placeholderTextColor="#999"
+              value={itemName}
+              onChangeText={setItemName}
+              style={styles.input}
+            />
+            <View style={{ flexDirection: 'row', gap: 10, marginTop: 8 }}>
+              <TextInput
+                placeholder="Price"
+                placeholderTextColor="#999"
+                value={itemPrice}
+                onChangeText={setItemPrice}
+                keyboardType="numeric"
+                style={[styles.input, { flex: 1 }]}
+              />
+              <TextInput
+                placeholder="Quantity"
+                placeholderTextColor="#999"
+                value={itemQty}
+                onChangeText={setItemQty}
+                keyboardType="numeric"
+                style={[styles.input, { flex: 1 }]}
+              />
+            </View>
+            <View style={styles.unitRow}>
+              {UNITS.map((u) => (
+                <Pressable
+                  key={u}
+                  onPress={() => setItemUnit(u)}
+                  style={[styles.unitChip, itemUnit === u && styles.unitChipActive]}
+                >
+                  <ThemedText style={{ fontSize: 11, color: itemUnit === u ? '#04342C' : '#fff' }}>
+                    {u}
+                  </ThemedText>
+                </Pressable>
+              ))}
+            </View>
+            <Pressable onPress={handleAddItem} disabled={addingItem} style={styles.addButton}>
+              {addingItem ? (
+                <ActivityIndicator size="small" color="#fff" />
+              ) : (
+                <ThemedText style={{ color: '#fff', fontWeight: '600', fontSize: 13 }}>
+                  Add / Update item
+                </ThemedText>
+              )}
+            </Pressable>
+          </View>
+        )}
+
+        {/* ── Today's stock ────────────────────────────── */}
         <ThemedText type="defaultSemiBold">Today's stock</ThemedText>
 
         {items.map((item) => {
@@ -306,10 +668,14 @@ export default function VendorAppScreen() {
           return (
             <View key={item.item_id} style={styles.itemCard}>
               <View style={styles.cardRow}>
-                <ThemedText type="defaultSemiBold" style={{ textTransform: 'capitalize' }}>
-                  {item.name}
-                </ThemedText>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                  <ThemedText style={{ fontSize: 28 }}>{getIcon(item.name)}</ThemedText>
+                  <ThemedText type="defaultSemiBold" style={{ textTransform: 'capitalize' }}>
+                    {item.name}
+                  </ThemedText>
+                </View>
                 <View style={[styles.badge, { backgroundColor: s.bg }]}>
+                  <View style={[styles.statusDot, { backgroundColor: s.dot }]} />
                   <ThemedText style={{ fontSize: 11, color: s.text }}>
                     {item.status.replace('_', ' ')}
                   </ThemedText>
@@ -331,7 +697,7 @@ export default function VendorAppScreen() {
 
         {items.length === 0 && (
           <ThemedText style={{ textAlign: 'center', opacity: 0.6, padding: 16 }}>
-            No items added yet today.
+            No items added yet today — use voice or manual form above.
           </ThemedText>
         )}
       </ScrollView>
@@ -346,10 +712,79 @@ const styles = StyleSheet.create({
   headerRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
   headerRightGroup: { flexDirection: 'row', alignItems: 'center', gap: 14, flexShrink: 0 },
   statusToggle: { alignItems: 'center', gap: 2 },
+  agentCard: {
+    backgroundColor: 'rgba(29,158,117,0.1)', borderRadius: 12,
+    padding: 18, borderWidth: 1, borderColor: '#1D9E75', alignItems: 'center',
+  },
+  micCircle: {
+    width: 120, height: 120, borderRadius: 60,
+    alignItems: 'center', justifyContent: 'center',
+    shadowColor: '#000', shadowOffset: { width: 0, height: 3 },
+    shadowOpacity: 0.2, shadowRadius: 6, elevation: 5,
+  },
+  recordingIndicator: {
+    flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 10,
+  },
+  recordingDot: { width: 8, height: 8, borderRadius: 4, backgroundColor: '#C0392B' },
+  transcriptBox: {
+    marginTop: 10, padding: 10, width: '100%',
+    backgroundColor: 'rgba(150,150,150,0.06)',
+    borderRadius: 8, borderLeftWidth: 2, borderLeftColor: '#1D9E75',
+  },
+  replayButton: {
+    flexDirection: 'row', alignItems: 'center', justifyContent: 'center',
+    gap: 8, backgroundColor: 'rgba(29,158,117,0.15)',
+    borderRadius: 30, paddingVertical: 12, width: '100%',
+    borderWidth: 1.5, borderColor: '#1D9E75',
+  },
+  warningBox: {
+    flexDirection: 'row', alignItems: 'flex-start', gap: 6,
+    backgroundColor: '#FAEEDA', borderRadius: 8, padding: 10, marginTop: 10, marginBottom: 10, width: '100%',
+  },
+  confirmItemCard: {
+    width: '100%', backgroundColor: 'rgba(150,150,150,0.08)',
+    borderRadius: 10, padding: 12, marginBottom: 8,
+    borderLeftWidth: 3, borderLeftColor: '#1D9E75',
+  },
+  confirmItemCardWarn: { borderLeftColor: '#BA7517' },
+  confirmItemHeader: { flexDirection: 'row', alignItems: 'center' },
+  iconCircle: {
+    width: 54, height: 54, borderRadius: 27,
+    backgroundColor: 'rgba(29,158,117,0.12)',
+    alignItems: 'center', justifyContent: 'center',
+  },
+  statusDot: { width: 8, height: 8, borderRadius: 4 },
+  removeButton: { marginLeft: 6 },
+  confirmItemDetails: { flexDirection: 'row', flexWrap: 'wrap', gap: 10, marginTop: 10 },
+  detailChip: {
+    flexDirection: 'row', alignItems: 'baseline', gap: 3,
+    backgroundColor: 'rgba(29,158,117,0.1)',
+    paddingHorizontal: 12, paddingVertical: 6, borderRadius: 10,
+  },
+  badge: {
+    flexDirection: 'row', alignItems: 'center', gap: 5,
+    paddingHorizontal: 8, paddingVertical: 3, borderRadius: 8,
+  },
+  confirmButton: {
+    width: '100%', backgroundColor: '#1D9E75', borderRadius: 12,
+    paddingVertical: 16, alignItems: 'center', marginTop: 12,
+  },
+  retryButton: {
+    flexDirection: 'row', alignItems: 'center', justifyContent: 'center',
+    gap: 8, marginTop: 12, paddingVertical: 10,
+  },
+  agentFeedback: {
+    marginTop: 10, padding: 10, width: '100%',
+    backgroundColor: 'rgba(150,150,150,0.08)', borderRadius: 8,
+  },
+  manualToggle: {
+    flexDirection: 'row', alignItems: 'center', justifyContent: 'center',
+    gap: 6, paddingVertical: 10,
+  },
   addCard: { backgroundColor: 'rgba(150,150,150,0.08)', borderRadius: 12, padding: 14 },
   input: {
-    backgroundColor: '#fff', borderRadius: 8, paddingHorizontal: 12, paddingVertical: 9,
-    fontSize: 13,
+    backgroundColor: '#fff', borderRadius: 8,
+    paddingHorizontal: 12, paddingVertical: 9, fontSize: 13,
   },
   unitRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 10 },
   unitChip: {
@@ -363,7 +798,6 @@ const styles = StyleSheet.create({
   },
   itemCard: { backgroundColor: 'rgba(150,150,150,0.08)', borderRadius: 12, padding: 14 },
   cardRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
-  badge: { paddingHorizontal: 8, paddingVertical: 3, borderRadius: 8 },
   soldOutButton: {
     flexDirection: 'row', alignItems: 'center', gap: 4, marginTop: 10, alignSelf: 'flex-start',
   },

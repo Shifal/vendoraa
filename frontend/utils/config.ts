@@ -1,1 +1,1 @@
-export const API_BASE_URL = 'http://192.168.2.123:8000'; // update this ONE place when your IP changes
+export const API_BASE_URL = 'http://192.168.2.220:8000'; // update this ONE place when your IP changes
