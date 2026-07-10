@@ -5,17 +5,13 @@ Vendors speak their daily stock updates (in Hindi, English, Tamil, or mixed
 languages) and an AI agent transcribes, extracts, and confirms the update
 before it goes live — no reading or typing required.
 
-![Vendor screen](./frontend/screenshot/VendorScreen1.jpeg)
-![Vendor screen](./frontend/screenshot/VendorScreen2.jpeg)
-![Vendor screen](./frontend/screenshot/VendorScreen3.jpeg)
-![Vendor screen](./frontend/screenshot/VendorScreen4.jpeg)
+![Vendor screen](./frontend/screenshot/VendorScreen1.jpeg) ![Vendor screen](./frontend/screenshot/VendorScreen2.jpeg)
+![Vendor screen](./frontend/screenshot/VendorScreen3.jpeg) ![Vendor screen](./frontend/screenshot/VendorScreen4.jpeg)
 
-![Buyer screen](./frontend/screenshot/BuyerScreen1.jpeg)
-![Buyer screen](./frontend/screenshot/BuyerScreen1.jpeg)
+![Buyer screen](./frontend/screenshot/BuyerScreen1.jpeg) ![Buyer screen](./frontend/screenshot/BuyerScreen1.jpeg)
 
 ## Demo Video
-
-[![Watch the demo](./frontend/screenshot/Vendoraa(Demo).mp4)
+![Watch the demo](./frontend/screenshot/Vendoraa(Demo).mp4)
 ---
 
 ## Table of Contents
