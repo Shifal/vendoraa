@@ -387,11 +387,6 @@ async def transcribe_audio(file: UploadFile = File(...)):
         transcript = result["text"].strip()
         detected_lang = result.get("language", "unknown")
 
-        # Whisper frequently confuses Hindi with Urdu since they're
-        # acoustically near-identical (Hindustani) and differ mainly in
-        # script. Our vendor base speaks Hindi/English/Hinglish/regional
-        # Indian languages, not Urdu, so re-transcribe forcing Hindi
-        # whenever Urdu is detected, to get Devanagari-consistent output.
         if detected_lang == "ur":
             result = whisper_model.transcribe(
                 tmp_path,

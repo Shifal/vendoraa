@@ -1,8 +1,8 @@
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useRef } from 'react';
 import {
   StyleSheet, View, ScrollView, ActivityIndicator,
   Pressable, TextInput, Alert, Switch, RefreshControl,
-  AppState, AppStateStatus
+  AppState, AppStateStatus, KeyboardAvoidingView, Platform,
 } from 'react-native';
 import { useLocalSearchParams, useRouter, Stack } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
@@ -38,8 +38,6 @@ const STATUS_STYLES: Record<string, { bg: string; text: string; dot: string }> =
   sold_out: { bg: '#F1EFE8', text: '#5F5E5A', dot: '#9A9890' },
 };
 
-// Emoji icons per normalized item name — no reading required to recognize
-// what item a card refers to. Falls back to a generic basket emoji.
 const ITEM_ICONS: Record<string, string> = {
   tomato: '🍅', onion: '🧅', potato: '🥔', mango: '🥭', chai: '☕',
   banana: '🍌', grapes: '🍇', cauliflower: '🥦', spinach: '🥬',
@@ -51,22 +49,36 @@ function getIcon(name: string): string {
   return ITEM_ICONS[name?.toLowerCase()] || '🧺';
 }
 
-// Maps Whisper's detected ISO language code to a text-to-speech voice
-// locale. Falls back to Hindi, which covers by far the largest share of
-// vendors and is close enough to be understood even if slightly off.
+// iOS supports a small set of offline TTS voices — these are the ones
+// reliably available on most Indian iOS devices without extra downloads.
+// Android has broader native TTS support via its built-in engine.
+// We always pass the locale — if the device doesn't have that voice
+// installed, iOS falls back gracefully rather than erroring.
 const TTS_LOCALE_MAP: Record<string, string> = {
-  hi: 'hi-IN', ta: 'ta-IN', te: 'te-IN', kn: 'kn-IN',
-  mr: 'mr-IN', bn: 'bn-IN', gu: 'gu-IN', pa: 'pa-IN',
-  en: 'en-IN',
+  hi: 'hi-IN',   // Hindi
+  ta: 'ta-IN',   // Tamil
+  te: 'te-IN',   // Telugu
+  kn: 'kn-IN',   // Kannada
+  mr: 'mr-IN',   // Marathi
+  bn: 'bn-IN',   // Bengali
+  gu: 'gu-IN',   // Gujarati
+  pa: 'pa-IN',   // Punjabi
+  en: 'en-IN',   // English (Indian)
+  ml: 'ml-IN',   // Malayalam
 };
 
 function speak(text: string, langCode?: string) {
-  if (!text) return;
+  if (!text?.trim()) return;
+  const locale = TTS_LOCALE_MAP[langCode || ''] || 'hi-IN';
   Speech.stop();
   Speech.speak(text, {
-    language: TTS_LOCALE_MAP[langCode || ''] || 'hi-IN',
-    rate: 0.88,
-    pitch: 1.0,
+    language: locale,
+    rate: 0.85,      // slightly slower than default — easier to follow
+    pitch: 1.05,     // slightly warmer than monotone default
+    onError: () => {
+      // If the locale isn't available, retry with English India
+      Speech.speak(text, { language: 'en-IN', rate: 0.85 });
+    },
   });
 }
 
@@ -77,6 +89,8 @@ type AgentState = 'idle' | 'recording' | 'processing' | 'confirming' | 'saving' 
 export default function VendorAppScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const router = useRouter();
+  const scrollRef = useRef<ScrollView>(null);
+
   const [vendor, setVendor] = useState<Vendor | null>(null);
   const [items, setItems] = useState<Item[]>([]);
   const [loading, setLoading] = useState(true);
@@ -90,7 +104,6 @@ export default function VendorAppScreen() {
   const [itemUnit, setItemUnit] = useState('kg');
   const [addingItem, setAddingItem] = useState(false);
 
-  // Voice agent state
   const [agentState, setAgentState] = useState<AgentState>('idle');
   const [agentFeedback, setAgentFeedback] = useState<string | null>(null);
   const [lastTranscript, setLastTranscript] = useState<string | null>(null);
@@ -119,7 +132,6 @@ export default function VendorAppScreen() {
 
   useEffect(() => { loadAll(); }, [loadAll]);
 
-  // Stop any in-flight speech when the screen unmounts.
   useEffect(() => {
     return () => { Speech.stop(); };
   }, []);
@@ -140,6 +152,17 @@ export default function VendorAppScreen() {
     });
     return () => { clearInterval(interval); subscription.remove(); };
   }, [vendor?.status, id]);
+
+  // Scroll to manual add form when it opens so keyboard doesn't hide it
+  const handleManualAddToggle = () => {
+    const next = !showManualAdd;
+    setShowManualAdd(next);
+    if (next) {
+      setTimeout(() => {
+        scrollRef.current?.scrollToEnd({ animated: true });
+      }, 150);
+    }
+  };
 
   const getCurrentLocation = async (): Promise<{ lat: number; lng: number } | null> => {
     try {
@@ -189,47 +212,45 @@ export default function VendorAppScreen() {
     setConfirmationSpeech(null);
   };
 
-  // ── Voice agent: start / stop ─────────────────────────
   const handleMicPress = async () => {
     if (agentState === 'recording') {
-      // Stop and extract
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
       setAgentState('processing');
       setAgentFeedback('Transcribing and understanding your voice...');
       try {
         const result = await stopAndExtract();
+
+        // ← Now language comes through correctly from vendor-agent.ts
+        const lang = result.language || 'hi';
         setLastTranscript(result.transcript || null);
-        setDetectedLanguage(result.language || 'hi');
+        setDetectedLanguage(lang);
 
         if (result.status === 'nothing_found') {
           Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
-          setAgentFeedback(`${result.message}`);
+          setAgentFeedback(result.message);
           setAgentState('done');
           return;
         }
 
-        // Always go to confirmation — vendor must verify
         setPendingItems(result.items || []);
         setUnclearNote(result.unclear || null);
         setConfirmationSpeech(result.confirmation_speech || null);
         setAgentState('confirming');
         setAgentFeedback(null);
 
-        // Speak the confirmation aloud immediately — this is the primary
-        // way an illiterate vendor checks the AI understood correctly.
+        // Speak confirmation in the vendor's actual detected language
         if (result.confirmation_speech) {
-          speak(result.confirmation_speech, result.language);
+          speak(result.confirmation_speech, lang);
         }
       } catch (err: any) {
         cancelRecording();
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
-        setAgentFeedback(`${err.message}`);
+        setAgentFeedback(err.message);
         setAgentState('done');
       }
       return;
     }
 
-    // Start recording
     resetAgent();
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
     setAgentState('recording');
@@ -237,29 +258,25 @@ export default function VendorAppScreen() {
       await startVoiceRecording();
     } catch (err: any) {
       setAgentState('idle');
-      setAgentFeedback(`${err.message}`);
+      setAgentFeedback(err.message);
     }
   };
 
-  // ── Confirmation: replay the spoken summary ──────────
   const replayConfirmation = () => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     if (confirmationSpeech) speak(confirmationSpeech, detectedLanguage);
   };
 
-  // ── Confirmation: speak just one item ────────────────
   const speakItem = (item: ExtractedItem) => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     if (item.speech) speak(item.speech, detectedLanguage);
   };
 
-  // ── Confirmation: remove a single item ───────────────
   const removeItem = (index: number) => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     setPendingItems((prev) => prev.filter((_, i) => i !== index));
   };
 
-  // ── Confirmation: vendor confirms → save ─────────────
   const handleConfirm = async () => {
     if (pendingItems.length === 0) {
       Alert.alert('Nothing to add', 'All items were removed. Try speaking again.');
@@ -275,12 +292,12 @@ export default function VendorAppScreen() {
         ? `\nSkipped: ${result.skipped.join(', ')}`
         : '';
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-      setAgentFeedback(`Added: ${savedList}${skippedMsg}`);
+      setAgentFeedback(`✅ Added: ${savedList}${skippedMsg}`);
       setAgentState('done');
       loadAll();
     } catch (err: any) {
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
-      setAgentFeedback(`${err.message}`);
+      setAgentFeedback(err.message);
       setAgentState('done');
     }
   };
@@ -339,9 +356,7 @@ export default function VendorAppScreen() {
     ? 'hourglass-outline'
     : 'mic';
 
-  const micBg = agentState === 'recording'
-    ? '#C0392B'
-    : '#1D9E75';
+  const micBg = agentState === 'recording' ? '#C0392B' : '#1D9E75';
 
   const micLabel = agentState === 'recording'
     ? 'Tap to stop'
@@ -350,7 +365,11 @@ export default function VendorAppScreen() {
     : 'Tap and speak your stock';
 
   return (
-    <View style={styles.container}>
+    <KeyboardAvoidingView
+      style={{ flex: 1 }}
+      behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+      keyboardVerticalOffset={0}
+    >
       <Stack.Screen options={{ headerShown: false }} />
 
       <View style={styles.header}>
@@ -383,7 +402,9 @@ export default function VendorAppScreen() {
       </View>
 
       <ScrollView
-        contentContainerStyle={{ padding: 16, gap: 14 }}
+        ref={scrollRef}
+        contentContainerStyle={{ padding: 16, gap: 14, paddingBottom: 40 }}
+        keyboardShouldPersistTaps="handled"
         refreshControl={
           <RefreshControl refreshing={refreshing} onRefresh={onRefresh}
             tintColor="#1D9E75" colors={['#1D9E75']} />
@@ -399,7 +420,6 @@ export default function VendorAppScreen() {
             Speak in any language — Hindi, English, Tamil, or mixed.
           </ThemedText>
 
-          {/* ── Mic button (hidden during confirmation) ── */}
           {agentState !== 'confirming' && agentState !== 'saving' && (
             <>
               <Pressable
@@ -436,7 +456,6 @@ export default function VendorAppScreen() {
             </>
           )}
 
-          {/* ── Transcript box (secondary aid — not required) ── */}
           {lastTranscript && (
             <View style={styles.transcriptBox}>
               <ThemedText style={{ fontSize: 10, opacity: 0.5, marginBottom: 2 }}>Heard:</ThemedText>
@@ -444,10 +463,8 @@ export default function VendorAppScreen() {
             </View>
           )}
 
-          {/* ── Confirmation UI ──────────────────────────── */}
           {(agentState === 'confirming' || agentState === 'saving') && (
             <View style={{ width: '100%' }}>
-              {/* Big replay-speech button — the primary confirmation channel */}
               <Pressable onPress={replayConfirmation} style={styles.replayButton}>
                 <Ionicons name="volume-high" size={22} color="#1D9E75" />
                 <ThemedText style={{ color: '#1D9E75', fontWeight: '700', fontSize: 13 }}>
@@ -480,15 +497,9 @@ export default function VendorAppScreen() {
                     ]}
                   >
                     <View style={styles.confirmItemHeader}>
-                      {/* Tap the icon to hear just this item spoken again */}
-                      <Pressable
-                        onPress={() => speakItem(item)}
-                        style={styles.iconCircle}
-                        hitSlop={6}
-                      >
+                      <Pressable onPress={() => speakItem(item)} style={styles.iconCircle} hitSlop={6}>
                         <ThemedText style={{ fontSize: 34 }}>{getIcon(item.name)}</ThemedText>
                       </Pressable>
-
                       <View style={{ flex: 1, marginLeft: 10 }}>
                         <ThemedText type="defaultSemiBold" style={{ textTransform: 'capitalize' }}>
                           {item.name}
@@ -500,8 +511,6 @@ export default function VendorAppScreen() {
                           </ThemedText>
                         </View>
                       </View>
-
-                      {/* Big, unambiguous remove target */}
                       <Pressable onPress={() => removeItem(index)} hitSlop={10} style={styles.removeButton}>
                         <Ionicons name="close-circle" size={30} color="#C0392B" />
                       </Pressable>
@@ -536,7 +545,6 @@ export default function VendorAppScreen() {
                         ⚠ {item.note}
                       </ThemedText>
                     )}
-
                     {item.price == null && item.status !== 'sold_out' && (
                       <ThemedText style={{ fontSize: 11, color: '#C0392B', marginTop: 4 }}>
                         Price missing — this item will be skipped unless you add it manually.
@@ -584,13 +592,11 @@ export default function VendorAppScreen() {
             </View>
           )}
 
-          {/* ── Post-save feedback ───────────────────────── */}
           {agentFeedback && agentState === 'done' && (
             <View style={styles.agentFeedback}>
               <ThemedText style={{ fontSize: 13 }}>{agentFeedback}</ThemedText>
             </View>
           )}
-
           {agentState === 'done' && (
             <Pressable onPress={resetAgent} style={{ marginTop: 10, alignSelf: 'center' }}>
               <ThemedText style={{ fontSize: 12, color: '#1D9E75' }}>Tap mic to speak again</ThemedText>
@@ -599,7 +605,7 @@ export default function VendorAppScreen() {
         </View>
 
         {/* ── Manual add toggle ────────────────────────── */}
-        <Pressable onPress={() => setShowManualAdd((v) => !v)} style={styles.manualToggle}>
+        <Pressable onPress={handleManualAddToggle} style={styles.manualToggle}>
           <Ionicons name={showManualAdd ? 'chevron-up' : 'chevron-down'} size={16} color="#1D9E75" />
           <ThemedText style={{ fontSize: 13, color: '#1D9E75', fontWeight: '600' }}>
             {showManualAdd ? 'Hide manual add' : 'Add item manually'}
@@ -615,15 +621,17 @@ export default function VendorAppScreen() {
               value={itemName}
               onChangeText={setItemName}
               style={styles.input}
+              returnKeyType="next"
             />
             <View style={{ flexDirection: 'row', gap: 10, marginTop: 8 }}>
               <TextInput
-                placeholder="Price"
+                placeholder="Price (₹)"
                 placeholderTextColor="#999"
                 value={itemPrice}
                 onChangeText={setItemPrice}
                 keyboardType="numeric"
                 style={[styles.input, { flex: 1 }]}
+                returnKeyType="next"
               />
               <TextInput
                 placeholder="Quantity"
@@ -632,6 +640,8 @@ export default function VendorAppScreen() {
                 onChangeText={setItemQty}
                 keyboardType="numeric"
                 style={[styles.input, { flex: 1 }]}
+                returnKeyType="done"
+                onSubmitEditing={handleAddItem}
               />
             </View>
             <View style={styles.unitRow}>
@@ -701,12 +711,11 @@ export default function VendorAppScreen() {
           </ThemedText>
         )}
       </ScrollView>
-    </View>
+    </KeyboardAvoidingView>
   );
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1 },
   center: { flex: 1, justifyContent: 'center', alignItems: 'center' },
   header: { backgroundColor: '#04342C', paddingTop: 60, paddingHorizontal: 16, paddingBottom: 18 },
   headerRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
@@ -739,7 +748,8 @@ const styles = StyleSheet.create({
   },
   warningBox: {
     flexDirection: 'row', alignItems: 'flex-start', gap: 6,
-    backgroundColor: '#FAEEDA', borderRadius: 8, padding: 10, marginTop: 10, marginBottom: 10, width: '100%',
+    backgroundColor: '#FAEEDA', borderRadius: 8, padding: 10,
+    marginTop: 10, marginBottom: 10, width: '100%',
   },
   confirmItemCard: {
     width: '100%', backgroundColor: 'rgba(150,150,150,0.08)',

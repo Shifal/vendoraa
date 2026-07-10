@@ -10,24 +10,18 @@ export type ExtractedItem = {
   status: string;
   confidence: string;
   note?: string;
-  /** Spoken-style phrase for this single item, in the vendor's own
-   * language/script — feed directly into text-to-speech. */
   speech?: string;
 };
 
 export type ExtractResult = {
   status: 'pending_confirmation' | 'nothing_found' | 'error';
   transcript: string;
+  language: string;          // ← added: Whisper-detected ISO language code
   items: ExtractedItem[];
   unclear: string;
   overall_confidence: string;
   message: string;
-  /** Spoken-style summary of ALL items + a yes/no question, in the
-   * vendor's own language/script — feed directly into text-to-speech. */
   confirmation_speech?: string;
-  /** Whisper's detected language code (e.g. "hi", "ta", "te"), used to
-   * pick the right text-to-speech voice locale. */
-  language?: string;
 };
 
 export type SaveResult = {
@@ -63,7 +57,7 @@ export async function stopAndExtract(): Promise<ExtractResult> {
 
   if (!uri) throw new Error('Recording failed — no audio captured');
 
-  // Step 1: upload to Whisper
+  // Step 1: upload to Whisper — get transcript + detected language
   const formData = new FormData();
   formData.append('file', {
     uri,
@@ -103,16 +97,19 @@ export async function stopAndExtract(): Promise<ExtractResult> {
 
   const extractData = await extractRes.json();
 
-  // Attach the Whisper-detected language so the UI knows which TTS voice
-  // locale to use when speaking confirmation_speech back to the vendor.
-  return { ...extractData, language };
+  // ← Critical fix: merge Whisper's language into the extract result
+  // so the component can use it for TTS in the correct voice/locale
+  return {
+    ...extractData,
+    language: language || 'hi',
+    transcript,
+  };
 }
 
 export async function confirmAndSave(
   vendorId: string,
   items: ExtractedItem[]
 ): Promise<SaveResult> {
-  // Filter out items without price (unless sold out) before sending
   const validItems = items.filter(
     (item) => item.price !== null || item.status === 'sold_out'
   );

@@ -22,22 +22,20 @@ type Vendor = {
   status: string;
   lat: number | null;
   lng: number | null;
-  last_heartbeat: string | null; // ISO timestamp — drives the freshness ring
+  last_heartbeat: string | null;
 };
 
-// Freshness ring color based on how long ago the vendor last pinged/updated.
-// Bright green = just updated, fading to grey = stale.
 function getFreshnessColor(lastHeartbeat: string | null, now: number): string {
-  if (!lastHeartbeat) return '#9B9B93'; // unknown / grey
+  if (!lastHeartbeat) return '#9B9B93';
   const updatedAt = new Date(lastHeartbeat).getTime();
   const ageMinutes = (now - updatedAt) / 60000;
 
-  if (ageMinutes < 0) return '#2ECC71';    // clock skew safety, treat as fresh
-  if (ageMinutes <= 2) return '#2ECC71';   // bright green — just updated
-  if (ageMinutes <= 8) return '#8BC34A';   // green-lime — recent
-  if (ageMinutes <= 15) return '#F1C40F';  // yellow — getting stale
-  if (ageMinutes <= 25) return '#E67E22';  // orange — quite stale
-  return '#9B9B93';                          // grey — very stale
+  if (ageMinutes < 0) return '#2ECC71';
+  if (ageMinutes <= 2) return '#2ECC71';
+  if (ageMinutes <= 8) return '#8BC34A';
+  if (ageMinutes <= 15) return '#F1C40F';
+  if (ageMinutes <= 25) return '#E67E22';
+  return '#9B9B93';
 }
 
 export default function BuyerHomeScreen() {
@@ -115,7 +113,6 @@ export default function BuyerHomeScreen() {
         600
       );
     } catch {
-      // silently ignore — button just won't animate this time
     } finally {
       setRecentering(false);
     }

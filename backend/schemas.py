@@ -19,7 +19,7 @@ class VendorOut(BaseModel):
     status: str
     lat: Optional[float] = None
     lng: Optional[float] = None
-    last_heartbeat: Optional[datetime] = None   # <-- added: drives the freshness ring on the buyer map
+    last_heartbeat: Optional[datetime] = None
 
     class Config:
         from_attributes = True

@@ -3,14 +3,8 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from database import SessionLocal
 import models
 
-# Generous windows — vendors manually control open/closed via the app toggle.
-# These only kick in if they abandoned the app without tapping "Closed"
-# (e.g. phone died, app crashed, or they just forgot).
-# A full 24h window means a vendor who opens at 7am won't be auto-closed
-# until 7am the next day, giving them a full working day without needing
-# to keep tapping their phone.
-HEARTBEAT_STALE_AFTER = timedelta(hours=12)   # open → stale after half a day of silence
-HEARTBEAT_CLOSE_AFTER = timedelta(hours=24)   # stale → closed after a full day of silence
+HEARTBEAT_STALE_AFTER = timedelta(hours=12)
+HEARTBEAT_CLOSE_AFTER = timedelta(hours=24)
 
 
 def expire_stale_reservations():
@@ -68,15 +62,12 @@ def check_vendor_staleness():
     try:
         now = datetime.utcnow()
 
-        # ── Midnight daily reset ───────────────────────────────────────
-        # If it's between 00:00 and 00:01 UTC (runs every 60s, so this
-        # fires once per day), close all vendors still marked open/stale
-        # and clear today's daily items so tomorrow starts fresh.
+        # ── Midnight daily reset
         if now.hour == 0 and now.minute == 0:
             midnight_reset(db, now)
             return
 
-        # ── Staleness check (safety net for abandoned sessions) ────────
+        # ── Staleness check (safety net for abandoned sessions)
         stale_cutoff = now - HEARTBEAT_STALE_AFTER
         going_stale = (
             db.query(models.Vendor)

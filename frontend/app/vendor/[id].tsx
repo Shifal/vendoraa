@@ -37,7 +37,6 @@ export default function VendorDetailScreen() {
   const [quantities, setQuantities] = useState<Record<string, number>>({});
   const [buyerId, setBuyerId] = useState<string | null>(null);
 
-  // Load the real logged-in buyer's id — replaces the old hardcoded TEMP_BUYER_ID
   useEffect(() => {
     (async () => {
       const stored = await getUser();

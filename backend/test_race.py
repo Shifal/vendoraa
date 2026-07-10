@@ -13,7 +13,6 @@ async def try_reserve(label, qty):
         print(f"{label} -> {resp.status_code}: {resp.json()}")
 
 async def main():
-    # Fired at the same time, both asking for more than what's likely left
     await asyncio.gather(
         try_reserve("Request A", 15),
         try_reserve("Request B", 15),
