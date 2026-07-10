@@ -5,13 +5,28 @@ Vendors speak their daily stock updates (in Hindi, English, Tamil, or mixed
 languages) and an AI agent transcribes, extracts, and confirms the update
 before it goes live — no reading or typing required.
 
-![Vendor screen](./frontend/screenshot/VendorScreen1.jpeg) ![Vendor screen](./frontend/screenshot/VendorScreen2.jpeg)
-![Vendor screen](./frontend/screenshot/VendorScreen3.jpeg) ![Vendor screen](./frontend/screenshot/VendorScreen4.jpeg)
+## Screenshots
 
-![Buyer screen](./frontend/screenshot/BuyerScreen1.jpeg) ![Buyer screen](./frontend/screenshot/BuyerScreen1.jpeg)
+### Vendor App
+
+<p float="left">
+  <img src="./frontend/screenshot/VendorScreen1.jpeg" width="160" alt="Vendor screen 1" />
+  <img src="./frontend/screenshot/VendorScreen2.jpeg" width="160" alt="Vendor screen 2" />
+  <img src="./frontend/screenshot/VendorScreen3.jpeg" width="160" alt="Vendor screen 3" />
+  <img src="./frontend/screenshot/VendorScreen4.jpeg" width="160" alt="Vendor screen 4" />
+</p>
+
+### Buyer App
+
+<p float="left">
+  <img src="./frontend/screenshot/BuyerScreen1.jpeg" width="160" alt="Buyer screen 1" />
+  <img src="./frontend/screenshot/BuyerScreen2.jpeg" width="160" alt="Buyer screen 2" />
+</p>
 
 ## Demo Video
-![Watch the demo](./frontend/screenshot/Vendoraa(Demo).mp4)
+
+📺 [Watch the demo](./frontend/screenshot/Vendoraa-Demo.mp4)
+
 ---
 
 ## Table of Contents
